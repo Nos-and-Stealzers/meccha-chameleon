@@ -128,7 +128,7 @@ const POSE_PAGES = [
 const lyingPose = (p) => { const r = POSES[p]?.root; return !!r && (Math.abs(r[0]) > 0.5 || Math.abs(r[2]) > 0.5); };
 const SIZES = { petite: [0.72, 0.72], normal: [1, 1], plump: [1.32, 1.04] };
 
-const _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _e = new THREE.Euler(), _x = new V3(1, 0, 0), _lean = new THREE.Quaternion();
+const _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _e = new THREE.Euler(), _x = new V3(1, 0, 0), _lean = new THREE.Quaternion(), _pv = new V3();
 const mirror = (d) => [-d[0], d[1], d[2]];
 const rotX = (d, a) => new V3(...d).applyAxisAngle(_x, a);
 function poseTargets(G, def, anim = {}) {
@@ -362,6 +362,59 @@ class Cham {
   }
   setSize(s) { if (SIZES[s]) { this.size = s; this.applyPose(); } }
   setYaw(y) { this.yaw = y; this.applyOrient(); }
+  /** How far the baked body sticks into solid map boxes (sum of depths in m, ~64 surface samples). Used to stop
+      turning from swinging a long pose through a wall; 0 when clear. */
+  penetration() {
+    if (!this.rig || !this.mesh || typeof colliders === 'undefined' || !colliders.length) return 0;
+    this.root.updateMatrixWorld(true);
+    const pos = this.rig.pickGeo.attributes.position, m = this.mesh.matrixWorld, n = pos.count, step = Math.max(1, Math.floor(n / 64));
+    const c = this.root.position, R = Math.max(this.dims.x, this.dims.y, this.dims.z) + 0.3;
+    let near = null;
+    for (const b of colliders) {
+      if (b.max.y <= c.y + 0.34 || b.min.y >= c.y + R * 2 || b.max.x < c.x - R || b.min.x > c.x + R || b.max.z < c.z - R || b.min.z > c.z + R) continue;
+      (near || (near = [])).push(b);
+    }
+    if (!near) return 0;
+    let depth = 0;
+    for (let i = 0; i < n; i += step) {
+      _pv.fromBufferAttribute(pos, i).applyMatrix4(m);
+      for (const b of near) {
+        if (_pv.y <= b.min.y + 0.02 || _pv.y >= b.max.y - 0.02) continue;
+        const dx = Math.min(_pv.x - b.min.x, b.max.x - _pv.x) - 0.015, dz = Math.min(_pv.z - b.min.z, b.max.z - _pv.z) - 0.015;
+        if (dx > 0 && dz > 0) depth += Math.min(dx, dz);
+      }
+    }
+    return depth;
+  }
+  /** After a pose change the body can poke into a wall (a long lying pose beside it). Slide it to the nearest spot where it fits. */
+  pushOutOfWalls() {
+    let base = this.penetration();
+    if (base < 0.01) return false;
+    const p = this.root.position, x0 = p.x, z0 = p.z;
+    for (let r = 0.03; r <= 0.5; r += 0.03) {
+      let best = null;
+      for (let k = 0; k < 16; k++) {
+        const a = k / 16 * Math.PI * 2;
+        p.set(x0 + Math.cos(a) * r, p.y, z0 + Math.sin(a) * r);
+        const pen = this.penetration();
+        if (pen < 0.01 && freeAt(p.x, p.z, this.body.r, 0.1, p.y) && (!best || pen < best.pen)) best = { x: p.x, z: p.z, pen };
+      }
+      if (best) { p.set(best.x, p.y, best.z); return true; }
+    }
+    p.set(x0, p.y, z0);
+    return false;
+  }
+  /** Turn towards `want`, but stop at the angle where the body would start to go into (or deeper into) solid geometry. */
+  setYawSafe(want) {
+    const cur = this.yaw, base = this.penetration();
+    if (!(base >= 0)) { this.setYaw(want); return true; }
+    const ok = (y) => { this.setYaw(y); return this.penetration() <= base + 1e-4; };
+    if (ok(want)) return true;
+    const d = angDiff(cur, want); let lo = 0, hi = 1;
+    for (let i = 0; i < 5; i++) { const mid = (lo + hi) / 2; if (ok(cur + d * mid)) lo = mid; else hi = mid; }
+    this.setYaw(cur + d * lo);
+    return false;
+  }
   /** Root rotation: roll about the surface normal, then yaw, then tilt (wall-lying = PI/2, ceiling = PI). */
   applyOrient() {
     this.root.rotation.set(this.tilt, this.yaw, 0, 'YXZ');
@@ -558,13 +611,28 @@ function buildHunterModel(av) {
   const T0 = poseTargets(G, def, {}); rig.apply(T0, 1);
   rig.group.updateMatrix(); rig.bake();
   const minY = rig.pickGeo.boundingBox.min.y * HUNTER_H; rig.group.position.y = -minY;
-  const anim = (dt, speed, swing) => {
+  let climbAmt = 0, climbT = 0;
+  /** climb: null when on foot, else the speed (m/s) the hunter is moving along the wall. */
+  const anim = (dt, speed, swing, climb = null) => {
     t += dt;
-    walkAmt = lerp(walkAmt, clamp(speed / 3, 0, 1), Math.min(1, dt * 8)); walkT += dt * (5 + speed * 1.6);
+    climbAmt = lerp(climbAmt, climb == null ? 0 : 1, Math.min(1, dt * 10));
+    if (climb != null) climbT += dt * (2 + Math.min(climb, 3) * 2.4);
+    walkAmt = lerp(walkAmt, clamp(speed / 3, 0, 1) * (1 - climbAmt), Math.min(1, dt * 8)); walkT += dt * (5 + speed * 1.6);
     const a = { walk: walkT, walkAmt, breath: Math.sin(t * 2) * 0.02, armsFixed: true };
+    if (climbAmt > 0.02) {
+      const kL = (Math.sin(climbT) + 1) / 2, kR = 1 - kL, w = climbAmt;
+      a.bend = 0.12 * w;
+      a.override = (aL, aR, lL, lR) => ({
+        aL: [[lerp(aL[0][0], 0.35, w), lerp(aL[0][1], lerp(0.15, 1, kL), w), lerp(aL[0][2], lerp(0.6, 0.35, kL), w)], [lerp(aL[1][0], 0.1, w), lerp(aL[1][1], lerp(0.5, 1, kL), w), lerp(aL[1][2], lerp(0.9, 0.3, kL), w)]],
+        aR: [[lerp(aR[0][0], -0.35, w), lerp(aR[0][1], lerp(0.15, 1, kR), w), lerp(aR[0][2], lerp(0.6, 0.35, kR), w)], [lerp(aR[1][0], -0.1, w), lerp(aR[1][1], lerp(0.5, 1, kR), w), lerp(aR[1][2], lerp(0.9, 0.3, kR), w)]],
+        lL: [[lerp(lL[0][0], 0.12, w), lerp(lL[0][1], lerp(-1, -0.5, kR), w), lerp(lL[0][2], lerp(0.1, 0.85, kR), w)], [lerp(lL[1][0], 0.05, w), lerp(lL[1][1], -1, w), lerp(lL[1][2], lerp(0, 0.25, kR), w)]],
+        lR: [[lerp(lR[0][0], -0.12, w), lerp(lR[0][1], lerp(-1, -0.5, kL), w), lerp(lR[0][2], lerp(0.1, 0.85, kL), w)], [lerp(lR[1][0], -0.05, w), lerp(lR[1][1], -1, w), lerp(lR[1][2], lerp(0, 0.25, kL), w)]],
+      });
+    }
     if (swing > 0) {
       const p = 1 - swing / 0.35, up = p < 0.4 ? p / 0.4 : 1 - (p - 0.4) / 0.6;
-      a.override = (aL, aR) => ({ aL: [[0.3, lerp(-0.4, 1, up), lerp(1, 0.25, up)], [0.05, lerp(-0.6, 0.6, up), lerp(1, -0.2, up)]], aR });
+      const base = a.override;
+      a.override = (aL, aR, lL, lR) => { const c = base ? base(aL, aR, lL, lR) : { aR, lL, lR }; return { ...c, aL: [[0.3, lerp(-0.4, 1, up), lerp(1, 0.25, up)], [0.05, lerp(-0.6, 0.6, up), lerp(1, -0.2, up)]] }; };
       a.bend = (1 - up) * 0.25;
     }
     rig.apply(poseTargets(G, def, a), 1 - Math.exp(-dt * 18));

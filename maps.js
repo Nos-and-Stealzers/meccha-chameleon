@@ -916,7 +916,7 @@ MAPS.market = {
 };
 
 const MAP_ORDER = ['mansion', 'backrooms', 'sewer', 'sugar', 'gallery', 'market'];
-const MAP_SET = 2;   // bump when a new map is added; online hosts only pick maps every player has
+const MAP_SET = 3;   // bump when a new map is added; online hosts only pick maps every player has
 
 /* ================= Lobby hub (not a playable round map) ================= */
 function signTex(title, sub, c1, c2, votes = 0, hot = false) {

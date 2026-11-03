@@ -357,7 +357,10 @@ const UI = {
       else list = [K('Shift', 'Sprint'), K('C', 'Crouch'), K('Space', 'Jump · by a wall: stick'), K('R', 'Poses'), K('F', 'Paint'), K('Z X', 'Turn')];
       if (G.online) list.push(K('T', 'Chat'));
     } else if (G.view === 'first') {
-      list = G.phase === 'prep' ? [K('Shift', 'Sprint'), K('Tab', 'Scores')] : [K('LMB', 'Tag'), K('RMB', 'Paintball'), K('E', 'Sonar ping'), K('Q', 'Mark spot'), K('Shift', 'Sprint')];
+      const fpc = G.fp?.climb;
+      list = G.phase === 'prep' ? [K('Shift', 'Sprint'), K('V', G.fpThird ? 'First person' : 'Third person'), K('Tab', 'Scores')]
+        : fpc ? [K('W S', 'Climb up / down'), K('A D', 'Shuffle'), K('LMB', 'Tag'), K('Space+S', 'Kick off'), K('C', 'Let go')]
+        : [K('LMB', 'Tag'), K('RMB', 'Paintball'), K('E', 'Sonar ping'), K('Q', 'Mark spot'), K('Space', 'Jump · hold at a wall: climb'), K('V', G.fpThird ? 'First person' : 'Third person')];
       if (G.online) list.push(K('T', 'Chat'));
     } else if (G.view === 'spec') { const hs = G.hunters.filter((h) => !h.local); if (hs.length) list = [`<span class="kp plain">Spectating <b>${esc(hs[G.specIdx % hs.length].name)}</b></span>`, K('1-9', 'Switch hunter'), K('Tab', 'Scores')]; }
     const html = list.join('');

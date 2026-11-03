@@ -28,13 +28,15 @@ function harness() {
   const core = source('core.js');
   vm.runInContext(core.slice(core.indexOf('function pushOut('), core.indexOf('function freeAt(')), c);
   const game = source('game.js');
-  for (const name of ['sprintHeld','crouchHeld','updateStamina','updateMyCham','updateFP']) vm.runInContext(functionSource(game,name), c);
+  c.envSolid = () => c.env; c.lerp = c.lerp || ((a,b,t)=>a+(b-a)*t);
+  vm.runInContext('const AIM_PAD = 0.1, _aimBox = new THREE.Box3(), _aimPt = new V3(), _aimFrom = new V3();', c);
+  for (const name of ['sprintHeld','crouchHeld','updateStamina','updateMyCham','aimHit','hunterAim','updateFP']) vm.runInContext(functionSource(game,name), c);
   vm.runInContext(source('systems.js').split('/* ======================= buried check')[0] + '\nglobalThis.Stick = Stick;', c);
   const rootObj = new THREE.Group();
   const P = { root: rootObj, body: { pos: rootObj.position, vy: 0, onGround: true, r: .15, h: .8 },
     pose: 'stand', yaw: 0, dims: new THREE.Vector3(.3,.8,.3), autoCrouch: false,
     setPose(p) { this.pose = p; this.body.h = p === 'crouch' ? .4 : .8; }, setYaw(y) { this.yaw = y; },
-    animate: noop, rebake: noop };
+    animate: noop, rebake: noop, tilt: 0, roll: 0, rollAxis: new THREE.Vector3(0,0,1), applyOrient: noop, setOrient: noop, penetration() { return 0; }, setYawSafe(y) { this.yaw = y; } };
   c.G.my = P;
   return c;
 }

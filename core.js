@@ -656,9 +656,29 @@ function surfaceColor(hit) {
   return [m.color.r * 255, m.color.g * 255, m.color.b * 255];
 }
 const rcEnv = new THREE.Raycaster();
-function envHit(origin, dir, far = 60, list = env) {
+/* Water, glass, puddles, rugs and towels lie a few cm above the floor. They are visual only: a hider lying under them
+   used to be shielded because the ray stopped on the thin sheet first. Hit tests, line of sight and the follow camera use
+   envSolid(); painting, the eyedropper and camouflage keep reading the full env list. */
+let _solidCache = { n: -1, ver: -1, list: [] }, _mapVer = 0;
+function isSoftEnv(m, b) {
+  if (m.userData.liquid || m.userData.soft) return true;
+  return b.max.y - b.min.y < 0.03 && b.min.y > 0.002 && b.min.y < 0.5;
+}
+function tagSoftEnv() {
+  _mapVer++;
+  for (const m of env) {
+    let b = _envBoxes.get(m);
+    if (!b) { m.updateWorldMatrix(true, false); b = new THREE.Box3().setFromObject(m); _envBoxes.set(m, b); }
+    if (isSoftEnv(m, b)) m.userData.soft = true;
+  }
+}
+function envSolid() {
+  if (_solidCache.n !== env.length || _solidCache.ver !== _mapVer) _solidCache = { n: env.length, ver: _mapVer, list: env.filter((m) => !m.userData.soft && !m.userData.liquid) };
+  return _solidCache.list;
+}
+function envHit(origin, dir, far = 60, list = null) {
   rcEnv.set(origin, dir); rcEnv.far = far;
-  return rcEnv.intersectObjects(list, false)[0] || null;
+  return rcEnv.intersectObjects(list || envSolid(), false)[0] || null;
 }
 const _envBoxes = new Map();
 function envNear(p, radius) {
@@ -724,24 +744,31 @@ function freeAt(x, z, r, h, y0 = 0) {
 
 /* ---------- navigation ---------- */
 let navCols = [];
+const _segP = { x: 0, z: 0 };
 function segClear(ax, az, bx, bz, r = 0.26, endTol = 0) {
   const L = Math.hypot(bx - ax, bz - az), n = Math.max(1, Math.ceil(L / 0.2)), tMax = L > 0 ? Math.max(0, (L - endTol) / L) : 1;
   const cols = navCols.length ? navCols : colliders;
+  // Broad phase: only boxes that touch the segment's bounding box (padded by the radius) can block it.
+  const x0 = Math.min(ax, bx) - r, x1 = Math.max(ax, bx) + r, z0 = Math.min(az, bz) - r, z1 = Math.max(az, bz) + r, near = [];
+  for (const c of cols) { if (c === gateBox || c.max.y <= STEP || c.min.y >= 1.8 || c.max.x < x0 || c.min.x > x1 || c.max.z < z0 || c.min.z > z1) continue; near.push(c); }
+  if (!near.length) return true;
   for (let i = 0; i <= n; i++) {
-    const t = i / n * tMax, x = ax + (bx - ax) * t, z = az + (bz - az) * t;
-    for (const c of cols) { if (c === gateBox || c.max.y <= STEP || c.min.y >= 1.8) continue; if (overlapsXZ({ x, z }, r, c)) return false; }
+    const t = i / n * tMax; _segP.x = ax + (bx - ax) * t; _segP.z = az + (bz - az) * t;
+    for (const c of near) if (overlapsXZ(_segP, r, c)) return false;
   }
   return true;
 }
 function buildNav(extraPts = []) {
   navCols = colliders.filter((c) => c !== gateBox && c.max.y > STEP && c.min.y < 1.8);
   NODES = [];
-  const add = (x, z) => { if (freeAt(x, z, 0.28, 1.6) || NODES.length < 0) NODES.push({ x, z, edges: [] }); };
+  const add = (x, z, g) => { if (freeAt(x, z, 0.28, 1.6) || NODES.length < 0) NODES.push({ x, z, edges: [], g: !!g }); };
   for (const zn of ZONES) for (const [x, z] of zn.pts) add(x, z);
-  for (const [x, z] of extraPts) add(x, z);
+  /* Extra points are [x, z] or [x, z, 1]. A 1 marks a dense walking-grid point: those only link to neighbours within
+     2.4 m, which keeps cluttered rooms connected without turning the graph into a hairball. */
+  for (const [x, z, g] of extraPts) add(x, z, g);
   for (let i = 0; i < NODES.length; i++) for (let j = i + 1; j < NODES.length; j++) {
-    const a = NODES[i], b = NODES[j];
-    if (Math.hypot(a.x - b.x, a.z - b.z) > 16) continue;
+    const a = NODES[i], b = NODES[j], d = Math.hypot(a.x - b.x, a.z - b.z);
+    if (d > ((a.g || b.g) ? 2.4 : 16)) continue;
     if (segClear(a.x, a.z, b.x, b.z)) { a.edges.push(b); b.edges.push(a); }
   }
   for (const a of NODES) if (!a.edges.length) {
@@ -749,6 +776,20 @@ function buildNav(extraPts = []) {
     for (const b of NODES) { if (b === a) continue; const d = Math.hypot(a.x - b.x, a.z - b.z); if (d < bd) { bd = d; best = b; } }
     if (best && segClear(a.x, a.z, best.x, best.z)) { a.edges.push(best); best.edges.push(a); }
   }
+}
+/** Dense-grid and wing nodes that cannot be reached from the spawn are dead ends for the AI: drop them (and their zone points). */
+function pruneUnreachable() {
+  if (!NODES.length || !MAP.playerSpawn) return;
+  const s = nearestNode(MAP.playerSpawn[0], MAP.playerSpawn[1]); if (!s) return;
+  const seen = new Set([s]), q = [s];
+  while (q.length) { const u = q.pop(); for (const v of u.edges) if (!seen.has(v)) { seen.add(v); q.push(v); } }
+  const inWing = (n) => ZONES.some((z) => z.wing && n.x >= z.x0 && n.x <= z.x1 && n.z >= z.z0 && n.z <= z.z1);
+  const keep = new Set(NODES.filter((n) => seen.has(n) || (!n.g && !inWing(n))));
+  if (keep.size === NODES.length) return;
+  const dead = new Set(NODES.filter((n) => !keep.has(n)).map((n) => n.x + ',' + n.z));
+  NODES = NODES.filter((n) => keep.has(n));
+  for (const n of NODES) n.edges = n.edges.filter((e) => keep.has(e));
+  for (const z of ZONES) if (z.wing) { const ok = z.pts.filter(([x, zz]) => !dead.has(x + ',' + zz)); if (ok.length) z.pts = ok; }
 }
 function nearestNode(x, z) {
   let best = null, bd = 1e9;
@@ -828,7 +869,7 @@ function loadMap(id, edits) {
   MAP.editsKey = editsKey(edits);
   MAP.editReport = applyMapEdits(edits);
   if (ex !== 1) mapGroup.traverse((o) => { if (o.isPointLight || o.isSpotLight) o.intensity *= ex; });
-  if (typeof contactShadows === 'function') contactShadows();
+  tagSoftEnv();
   if (def.gate) {
     const g = def.gate, w = g.w || 1.8, h = g.h || 2.3;
     gateMesh = new THREE.Mesh(new THREE.BoxGeometry(g.a === 'h' ? w : 0.16, h, g.a === 'h' ? 0.16 : w), tm('hazard', 3, 4, 0.7));
@@ -841,6 +882,9 @@ function loadMap(id, edits) {
     for (const d of [-1.3, 1.3]) { const x = g.a === 'h' ? g.x : g.x + d, z = g.a === 'h' ? g.z + d : g.z; if (freeAt(x, z, 0.3, 1.6)) extra.push([x, z]); }
   }
   buildNav(extra);
+  if (typeof MAP.afterNav === 'function' && MAP.afterNav(extra)) buildNav(extra);   // extra cover is placed where the finished nav graph says it won't block a lane
+  pruneUnreachable();
+  if (typeof contactShadows === 'function') contactShadows();
   setGate(true);
   qualityMap = mapGroup;
   QUALITY.warmupUntil = performance.now() + 3000;

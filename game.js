@@ -363,7 +363,7 @@ class Hunter {
     this.nameTag = textSprite(name, 'rgba(15,18,26,.75)', '#ffffff', 0.26); this.nameTag.position.y = 2.08; this.nameTag.visible = !ai; this.group.add(this.nameTag);
     scene.add(this.group); this.sync();
   }
-  sync() { this.group.position.copy(this.pos); this.group.rotation.y = this.yaw; }
+  sync() { this.group.position.copy(this.pos); this.group.rotation.set(this.leanX || 0, this.yaw, 0, 'YXZ'); }
   dispose() { scene.remove(this.group); this.model.mat.dispose(); this.model.rig.dispose(); }
   eye() { return new V3(this.pos.x, this.pos.y + 1.55, this.pos.z); }
   /** Occlusion veto, not detection: render-diff vision still decides who is noticeable. */
@@ -378,8 +378,11 @@ class Hunter {
     if (this.swing > 0) this.swing -= dt;
     if (this.markT > 0) this.markT -= dt;
     const d = Math.hypot(this.pos.x - this.animLast.x, this.pos.z - this.animLast.z) / Math.max(dt, 1e-4);
+    const dy = Math.abs(this.pos.y - this.animLast.y) / Math.max(dt, 1e-4);
     this.spd = lerp(this.spd, Math.min(d, 8), Math.min(1, dt * 8)); this.animLast.copy(this.pos);
-    if (this.group.visible) this.model.anim(dt, this.spd, Math.max(0, this.swing));
+    this.climbV = lerp(this.climbV || 0, Math.min(Math.max(d, dy), 4), Math.min(1, dt * 8));
+    this.leanX = lerp(this.leanX || 0, this.climbing ? 0.16 : 0, Math.min(1, dt * 8));
+    if (this.group.visible) this.model.anim(dt, this.spd, Math.max(0, this.swing), this.climbing ? this.climbV : null);
   }
   puppet(dt) {
     if (this.target) {
@@ -670,7 +673,7 @@ const PAINTBALL = '#ff2bd6';
 const G = {
   phase: 'boot', t: 0, timer: 0, D: DIFF.normal, P: null,
   online: false, isHost: true, myId: 'me',
-  hiders: [], hunters: [], my: null, myHunter: null, fp: null, fxHide: [],
+  hiders: [], hunters: [], my: null, myHunter: null, fp: null, fxHide: [], fpThird: false, fpDist: 3.0,
   view: 'third', paint: false, paused: false,
   ctrl: { yaw: 0, pitch: 0.32, dist: 2.3 }, paintCam: { yaw: 0, pitch: 0.2, dist: 1.7 },
   stats: {}, ab: {}, specIdx: 0, fx: [], labels: [], balls: [], splats: [], rings: [], bubbles: [],
@@ -1131,7 +1134,7 @@ const G = {
       }
       if (this.myHunter && this.fp && !hub) {
         const p = this.fp.pos;
-        const msg = { k: 'st', a: 'h', id: this.myHunter.id, p: [+p.x.toFixed(2), +p.y.toFixed(2), +p.z.toFixed(2)], y: +(this.fp.yaw + Math.PI).toFixed(2) };
+        const msg = { k: 'st', a: 'h', id: this.myHunter.id, p: [+p.x.toFixed(2), +p.y.toFixed(2), +p.z.toFixed(2)], y: +this.myHunter.yaw.toFixed(2), cl: this.fp.climb ? 1 : 0 };
         const sig = JSON.stringify(msg);
         if (force || sig !== this.lastHSig) { this.lastHSig = sig; Net.relay(msg); }
       }
@@ -1160,7 +1163,7 @@ const G = {
         if (d.a === 'c') {
           const c = this.findCham(d.id); if (!c || c.local) break;
           applyRemoteCham(c, d);
-        } else { const h = this.findHunter(d.id); if (h && !h.local) h.target = { x: d.p[0], y: d.p[1], z: d.p[2], yaw: d.y }; }
+        } else { const h = this.findHunter(d.id); if (h && !h.local) { h.target = { x: d.p[0], y: d.p[1], z: d.p[2], yaw: d.y }; h.climbing = !!d.cl; } }
         break;
       }
       case 'tex': { const c = this.findCham(d.id); if (c && !c.local) c.loadTex(d.url); break; }
@@ -1287,6 +1290,8 @@ function onlineMap(want, players) {
   const min = Math.min(MAP_SET, ...players.map(mapSetOf));
   if (MAPS[want] && (MAPS[want].mapSet || 1) <= min) return want;
   const ok = MAP_ORDER.filter((id) => (MAPS[id].mapSet || 1) <= min);
+  // Every map grew in map set 3: with an older client in the room there is no map both sides build the same.
+  if (!ok.length) { toast('Someone in the room is on an older version. Update the game so everyone loads the same maps.', 'warn'); return MAPS[want] ? want : 'mansion'; }
   const fb = ok.includes('mansion') ? 'mansion' : ok[0];
   if (MAPS[want]) toast(`${MAPS[want].name} needs everyone on the latest version, playing ${MAPS[fb].name}`, 'warn');
   return fb;
@@ -1447,7 +1452,7 @@ function splatOn(c, uv, col) {
   c.flush(); Sound.splatHit(c.center());
 }
 const ballGeo = new THREE.SphereGeometry(0.07, 12, 8);
-const rcBall = new THREE.Raycaster();
+const rcBall = new THREE.Raycaster(), rcBall2 = new THREE.Raycaster();
 function spawnBall(p, v, own, by) {
   const m = new THREE.Mesh(ballGeo, new THREE.MeshBasicMaterial({ color: PAINTBALL })); m.position.copy(p); scene.add(m);
   G.balls.push({ m, v, own, by, life: 3 }); G.fxHide.push(m);
@@ -1459,7 +1464,21 @@ function updateBalls(dt) {
     b.v.y -= 9.8 * dt;
     const step = b.v.clone().multiplyScalar(dt), len = step.length();
     rcBall.set(from, step.clone().normalize()); rcBall.far = len + 0.07;
-    const h = rcBall.intersectObjects([...env, ...G.targets().map((c) => c.mesh)], false)[0];
+    let h = rcBall.intersectObjects([...envSolid(), ...G.targets().map((c) => c.mesh)], false)[0];
+    if (!h || !h.object.userData.cham) {
+      // forgiving pass: a ball that grazes the padded body box still splats it, if no wall is in the way
+      const wd = h ? h.distance : Infinity;
+      for (const c of G.targets()) {
+        const g = c.mesh.geometry; if (!g.boundingBox) g.computeBoundingBox();
+        c.mesh.updateWorldMatrix(true, false);
+        _aimBox.copy(g.boundingBox).applyMatrix4(c.mesh.matrixWorld).expandByScalar(0.05);
+        if (!rcBall.ray.intersectBox(_aimBox, _aimPt)) continue;
+        const d = from.distanceTo(_aimPt); if (d > len + 0.07 || d > wd) continue;
+        rcBall2.set(_aimPt.clone(), c.center().sub(_aimPt).normalize()); rcBall2.far = 1.2;
+        const sk = rcBall2.intersectObject(c.mesh, false)[0];
+        if (sk) { h = sk; break; }
+      }
+    }
     if (h || b.life <= 0) {
       scene.remove(b.m);
       if (h && b.own) {
@@ -1549,6 +1568,7 @@ function onKey(e) {
     if (e.code === 'BracketLeft' || e.code === 'BracketRight') { UI.setBrush(UI.brush + (e.code === 'BracketLeft' ? -2 : 2)); return; }
     if (e.code === 'Escape') togglePaint();
   }
+  if (G.view === 'first' && e.code === 'KeyV' && (G.phase === 'hunt' || G.phase === 'prep')) { G.fpThird = !G.fpThird; UI.prompts?.(); toast(G.fpThird ? 'Third person' : 'First person'); return; }
   if (G.view === 'first' && G.phase === 'hunt' && e.code === 'KeyE') { hunterPing(); return; }
   if (G.view === 'first' && G.phase === 'hunt' && e.code === 'KeyQ') { hunterMark(); return; }
   if (!controllable()) { if (G.view === 'spec' && /Digit[1-9]/.test(e.code)) G.specIdx = +e.code.slice(5) - 1; return; }
@@ -1580,14 +1600,18 @@ function updateTurn(P, dt) {
   const dir = keys.KeyZ && !keys.ControlLeft && !keys.ControlRight ? 1 : keys.KeyX ? -1 : 0;
   if (dir && dir === P.turnDir && !UI.chatOpen) { P.turnHeld += dt; if (P.turnHeld > TURN.hold) P.turnGoal = P.yaw + angDiff(P.yaw, P.turnGoal) + dir * TURN.rate * dt; }
   const d = angDiff(P.yaw, P.turnGoal);
-  if (Math.abs(d) < 0.002 && !dir) { P.setYaw(P.turnGoal); P.turnGoal = null; P.rebake(); return; }
-  P.setYaw(P.yaw + d * Math.min(1, dt * 16));
+  if (Math.abs(d) < 0.002 && !dir) { P.setYawSafe(P.turnGoal); P.turnGoal = null; P.rebake(); return; }
+  const before = P.yaw;
+  P.setYawSafe(P.yaw + d * Math.min(1, dt * 16));
+  // A wall stopped the turn: drop the goal so the body doesn't keep pushing at it (or spin the long way round later).
+  if (Math.abs(angDiff(before, P.yaw)) < 1e-4 && Math.abs(d) > 0.01 && !dir) { P.turnGoal = null; P.rebake(); }
 }
 function setPose(p) {
   const P = G.my; if (!P || !POSES[p]) return;
   if (POSES[p].emote) { if (P.stick) { toast('Emotes need your feet on the floor'); return; } P.setEmote(p); return; }
   if (P.stick) { P.pose = p; Stick.repose(P); UI.refreshBars(); UI.prompts?.(); return; }
   P.setPose(p);
+  P.pushOutOfWalls();
   if (POSES[p].wall) {
     const dirs = []; for (let i = 0; i < 12; i++) { const a = i / 12 * Math.PI * 2; dirs.push(new V3(Math.sin(a), 0, Math.cos(a))); }
     const hit = Stick.probe(P, dirs);
@@ -1700,6 +1724,7 @@ renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
 renderer.domElement.addEventListener('wheel', (e) => {
   if (G.paint) G.paintCam.dist = clamp(G.paintCam.dist + Math.sign(e.deltaY) * 0.18, 0.8, 5);
   else if (G.view === 'third' || G.view === 'spec') G.ctrl.dist = clamp(G.ctrl.dist + Math.sign(e.deltaY) * 0.25, 1.0, 6);
+  else if (G.view === 'first' && G.fpThird) G.fpDist = clamp(G.fpDist + Math.sign(e.deltaY) * 0.3, 1.4, 6);
 }, { passive: true });
 
 /* Paint feedback is local-only. The footprint hugs the picked surface and is deliberately absent from env,
@@ -1834,15 +1859,48 @@ function togglePaint() {
 
 /* ---------- hunter bonk ---------- */
 const rcBonk = new THREE.Raycaster();
+/* Hit testing for tags and paintballs.
+   1. Exact: the ray against the skinned body mesh.
+   2. Forgiving: the ray against the body's bounding box grown by AIM_PAD, so a flick that clips a thin limb, a flat pose or
+      a hider tucked against a wall still counts. Both only count when no solid world surface is in front of the target.
+   Water, glass, rugs and other overlays are not solid (envSolid), so hiders lying under them can be hit. */
+const AIM_PAD = 0.1, _aimBox = new THREE.Box3(), _aimPt = new V3(), _aimFrom = new V3();
+function aimHit(origin, dir, far, targets) {
+  rcBonk.set(origin, dir); rcBonk.far = far;
+  const world = rcBonk.intersectObjects(envSolid(), false)[0] || null, wd = world ? world.distance : Infinity;
+  const direct = rcBonk.intersectObjects(targets.map((c) => c.mesh), false)[0];
+  if (direct && direct.distance <= wd + 0.015) return { cham: direct.object.userData.cham, point: direct.point, distance: direct.distance, hit: direct };
+  let best = null;
+  for (const c of targets) {
+    const g = c.mesh.geometry; if (!g.boundingBox) g.computeBoundingBox();
+    c.mesh.updateWorldMatrix(true, false);
+    _aimBox.copy(g.boundingBox).applyMatrix4(c.mesh.matrixWorld).expandByScalar(AIM_PAD);
+    if (!rcBonk.ray.intersectBox(_aimBox, _aimPt)) continue;
+    const d = origin.distanceTo(_aimPt);
+    if (d > far || d > wd) continue;
+    if (!best || d < best.distance) best = { cham: c, point: _aimPt.clone(), distance: d, hit: null };
+  }
+  if (best) return best;
+  return world ? { cham: null, point: world.point, distance: wd, hit: world } : null;
+}
+/** The tag ray: straight through the crosshair. In third person it starts at the hunter's head height on the sight line
+    so the 3.3 m reach is measured from the hunter, not from the camera behind. */
+function hunterAim() {
+  rcBonk.setFromCamera(new THREE.Vector2(0, 0), camera);
+  const ray = rcBonk.ray, o = _aimFrom.copy(ray.origin), d = ray.direction.clone();
+  if (G.fpThird && G.fp) {
+    const eye = new V3(G.fp.pos.x, G.fp.pos.y + 1.55, G.fp.pos.z);
+    o.addScaledVector(d, Math.max(0, eye.clone().sub(o).dot(d)));
+  }
+  return aimHit(o.clone(), d, 3.3, G.targets());
+}
 function bonk() {
   if (swingT > 0) return;
   if (!Seeker.canSwing()) { toast(`Out of tags. Next one in ${Math.ceil(SEEK.tagRegen - G.ab.tagT)}s`, 'warn'); Sound.click(); return; }
   swingT = 0.32; Sound.swoosh(null);
+  if (G.fpThird && G.myHunter) G.myHunter.doSwing();
   if (G.online) Net.relay({ k: 'ev', ev: { e: 'swing', id: G.myHunter.id } });
-  rcBonk.setFromCamera(new THREE.Vector2(0, 0), camera); rcBonk.far = 3.3;
-  const meshes = G.targets().map((c) => c.mesh);
-  const h = rcBonk.intersectObjects([...env, ...meshes], false)[0];
-  const cham = h && h.object.userData.cham;
+  const h = hunterAim(), cham = h && h.cham;
   Seeker.onSwing(!!cham, !!h && !cham);
   if (cham) { Sound.bonk(h.point); G.requestTag(cham.id); }
   else if (h) Sound.thud();
@@ -1855,6 +1913,7 @@ function updateMyCham(dt) {
   let moving = false;
   const free = !G.paint && !UI.chatOpen && !UI.wheelOpen && !UI.panelOpen && !G.paused;
   if (G.intro && G.intro.t < 1.1) { P.animate(dt, false); collideBody(P.body, dt, true); return; }
+  if (P.blend) Stick.tickBlend(P, dt);
   if (P.stick) {
     Stick.update(P, dt, free);
     if (P.stick) {
@@ -1882,7 +1941,7 @@ function updateMyCham(dt) {
       stepNoise(P, dt, sprint, P.root.position);
       moveBody(P.body, vx * sp * dt, vz * sp * dt);
       P.turnGoal = null;
-      P.setYaw(P.yaw + angDiff(P.yaw, Math.atan2(vx, vz)) * Math.min(1, dt * 12));
+      P.setYawSafe(P.yaw + angDiff(P.yaw, Math.atan2(vx, vz)) * Math.min(1, dt * 12));
     }
     if (keys.Space && P.body.onGround && POSES[P.pose].move) { P.body.vy = 6.1; P.body.onGround = false; Sound.jump(); }
   }
@@ -1924,6 +1983,12 @@ function updateFP(dt) {
   const free = !G.paint && !UI.chatOpen && !UI.wheelOpen && !UI.panelOpen && !G.paused;
   let mx = 0, mz = 0;
   if (free) { if (keys.KeyW) mz -= 1; if (keys.KeyS) mz += 1; if (keys.KeyA) mx -= 1; if (keys.KeyD) mx += 1; }
+  if (f.climbCD > 0) f.climbCD -= dt;
+  let climbing = false;
+  if (f.climb) climbing = HClimb.update(f, dt, free);
+  else if (free && keys.Space && G.phase === 'hunt' && !G.myHunter?.caught && ((!f.onGround && HClimb.tryAttach(f)) || HClimb.tryVault(f))) climbing = true;
+  if (f.kick) { moveBody(f, f.kick.x * dt, f.kick.z * dt); f.kick.t -= dt; if (f.kick.t <= 0) f.kick = null; }
+  if (climbing) { mx = 0; mz = 0; }
   if (mx || mz) {
     const y = f.yaw, fx = -Math.sin(y), fz = -Math.cos(y), rx = Math.cos(y), rz = -Math.sin(y);
     const vx = fx * -mz + rx * mx, vz = fz * -mz + rz * mx, l = Math.hypot(vx, vz);
@@ -1935,23 +2000,39 @@ function updateFP(dt) {
   } else f.sprinting = false;
   updateStamina(dt, f.sprinting && (mx || mz));
   const tf = sprintHeld() && f.sprinting && (mx || mz) ? 6 : 0; camera.fov = lerp(camera.fov, (SETTINGS.fov || 75) + tf, Math.min(1, dt * 6)); camera.updateProjectionMatrix();
-  if (keys.Space && f.onGround && free) { f.vy = 6.4; f.onGround = false; }
-  collideBody(f, dt, true);
-  camera.position.set(f.pos.x, f.pos.y + 1.6, f.pos.z);
-  camera.rotation.set(f.pitch, f.yaw, 0, 'YXZ');
+  if (keys.Space && f.onGround && free && !climbing) { f.vy = 6.4; f.onGround = false; }
+  collideBody(f, dt, !climbing);
+  const hv = !!G.fpThird;
+  if (hv !== !!f.viewThird) { f.viewThird = hv; CAM.ok = false; CAM.dist = null; toolVM.visible = !hv; }
+  if (hv) {
+    f.pitch = clamp(f.pitch, -1.15, 0.5);
+    camTarget.set(f.pos.x + Math.cos(f.yaw) * 0.32, f.pos.y + 1.45, f.pos.z - Math.sin(f.yaw) * 0.32);
+    thirdCam(camTarget, f.yaw, -f.pitch, G.fpDist, dt, false);
+  } else {
+    camera.position.set(f.pos.x, f.pos.y + 1.6, f.pos.z);
+    camera.rotation.set(f.pitch, f.yaw, 0, 'YXZ');
+  }
   if (swingT > 0) swingT -= dt;
   const s = swingT > 0 ? Math.sin((1 - swingT / 0.32) * Math.PI) : 0;
   const bob = (mx || mz) && f.onGround ? Math.sin(G.t * 10) * 0.015 : 0;
   toolVM.rotation.set(0.4 - s * 1.5, 0, -0.3); toolVM.position.set(0.34, -0.5 + bob, -0.75 - s * 0.1);
-  if (G.myHunter) { G.myHunter.pos.copy(f.pos); G.myHunter.yaw = f.yaw + Math.PI; G.myHunter.sync(); }
-  rcBonk.setFromCamera(new THREE.Vector2(0, 0), camera); rcBonk.far = 3.3;
-  UI.crossHot(!!rcBonk.intersectObjects([...env, ...G.targets().map((c) => c.mesh)], false)[0]);
+  if (G.myHunter) {
+    const H = G.myHunter;
+    H.pos.copy(f.pos); H.yaw = f.climb ? f.climb.modelYaw : f.yaw + Math.PI;
+    H.climbing = !!f.climb; H.group.visible = hv; H.nameTag.visible = false;
+    if (hv) H.animTool(dt);
+    else { H.leanX = 0; H.animLast.copy(H.pos); }
+    H.sync();
+  }
+  const aim = hunterAim();
+  UI.crossHot(!!aim);
 }
 const camTarget = new V3();
 /* Follow camera. The old version lerped the camera POSITION toward the orbit point, so every mouse turn lagged ~70 ms
    and cut a chord through the orbit (camera swung in toward the body while turning). Now the orbit angle follows the
    mouse exactly; only the pivot (body motion) and the wall-collision distance are smoothed. */
-const CAM = { pivot: new V3(), ok: false, dist: null, dir: new V3() };
+const CAM = { pivot: new V3(), ok: false, dist: null, dir: new V3(), o: new V3() };
+const CAM_RING = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 function camWallDist(h, dist) {
   if (!h) return dist;
   const margin = lerp(0.12, 0.25, clamp((h.distance - 0.4) / 0.6, 0, 1));
@@ -1962,7 +2043,14 @@ function thirdCam(target, yaw, pitch, dist, dt, snap) {
   if (snap || !CAM.ok || pv.distanceToSquared(target) > 9) pv.copy(target); else pv.lerp(target, 1 - Math.exp(-dt * 20));
   CAM.ok = true;
   const dir = CAM.dir.set(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
-  const want = camWallDist(envHit(pv, dir, dist + 0.3), dist);
+  // One ray slips through wall corners and thin edited walls while you orbit, so the camera is tested as a small
+  // square: the centre ray plus four rays offset 12 cm around it. The nearest hit wins.
+  let want = camWallDist(envHit(pv, dir, dist + 0.3), dist);
+  const rx = -Math.cos(yaw), rz = Math.sin(yaw);
+  for (const [sx, sy] of CAM_RING) {
+    const o = CAM.o.set(pv.x + rx * sx * 0.12, pv.y + sy * 0.12, pv.z + rz * sx * 0.12);
+    want = Math.min(want, camWallDist(envHit(o, dir, dist + 0.3), dist));
+  }
   // A wall cutting in pulls the camera in at once (never look through it); opening space eases back out.
   CAM.dist = snap || CAM.dist == null || want < CAM.dist ? want : CAM.dist + (want - CAM.dist) * (1 - Math.exp(-dt * 7));
   camera.position.copy(pv).addScaledVector(dir, CAM.dist);

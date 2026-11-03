@@ -31,7 +31,7 @@ function ctx(extra = {}) {
   return c;
 }
 function body(c) {
-  const P = { yaw: 0, stick: null, turnGoal: null, rebaked: 0, setYaw(y) { this.yaw = y; }, rebake() { this.rebaked++; }, setPose() {}, pose: 'stand', emote: null };
+  const P = { yaw: 0, stick: null, turnGoal: null, rebaked: 0, setYaw(y) { this.yaw = y; }, setYawSafe(y) { this.yaw = y; }, rebake() { this.rebaked++; }, setPose() {}, pose: 'stand', emote: null };
   c.G.my = P; return P;
 }
 
